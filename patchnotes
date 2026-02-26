@@ -1,0 +1,1057 @@
+#!/usr/bin/env bash
+# patchnotes — Smart cross-repo changelog generator
+# Scans git repos in a workspace and generates grouped, categorized changelogs
+# Zero dependencies: bash + git + coreutils
+# https://github.com/Samael27/patchnotes
+
+set -uo pipefail
+
+VERSION="1.0.0"
+SCRIPT_NAME="patchnotes"
+
+# ─── Defaults ───────────────────────────────────────────────────────────────
+
+WORKSPACE="${PATCHNOTES_WORKSPACE:-$(pwd)}"
+PERIOD="week"          # day, week, month, or Nd (e.g. 7d)
+FORMAT="terminal"      # terminal, markdown, json
+OUTPUT=""               # file path (empty = stdout)
+AUTHOR=""               # filter by author
+SKIP_EMPTY=true         # skip repos with no commits in period
+SHOW_STATS=true         # show summary stats
+GROUP_BY="repo"         # repo, category, date
+INCLUDE_MERGES=false    # include merge commits
+MAX_REPOS=50            # safety limit
+
+# ─── Colors ─────────────────────────────────────────────────────────────────
+
+if [[ -t 1 ]] && [[ "${NO_COLOR:-}" == "" ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'
+    BLUE='\033[0;34m'
+    MAGENTA='\033[0;35m'
+    CYAN='\033[0;36m'
+    WHITE='\033[1;37m'
+    DIM='\033[0;90m'
+    BOLD='\033[1m'
+    RESET='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' WHITE='' DIM='' BOLD='' RESET=''
+fi
+
+# ─── Helpers ────────────────────────────────────────────────────────────────
+
+usage() {
+    cat <<EOF
+${BOLD}${SCRIPT_NAME}${RESET} v${VERSION} — Smart cross-repo changelog generator
+
+${BOLD}USAGE${RESET}
+    ${SCRIPT_NAME} [command] [options]
+
+${BOLD}COMMANDS${RESET}
+    generate        Generate changelog (default)
+    repos           List discovered repos
+    authors         List active authors
+    stats           Show commit statistics
+    help            Show this help
+
+${BOLD}OPTIONS${RESET}
+    -w, --workspace DIR    Workspace root (default: cwd)
+    -p, --period PERIOD    Time period: day, week, month, Nd (default: week)
+    -f, --format FORMAT    Output: terminal, markdown, json (default: terminal)
+    -o, --output FILE      Write to file instead of stdout
+    -a, --author NAME      Filter by author name/email
+    -g, --group-by MODE    Group: repo, category, date (default: repo)
+    --include-merges       Include merge commits
+    --no-stats             Hide summary statistics
+    --no-skip-empty        Show repos even if no commits
+    --max-repos N          Max repos to scan (default: 50)
+    -V, --version          Show version
+
+${BOLD}EXAMPLES${RESET}
+    ${SCRIPT_NAME}                           # This week's changes
+    ${SCRIPT_NAME} -p day                    # Today's changes
+    ${SCRIPT_NAME} -p month -f markdown      # Monthly changelog in markdown
+    ${SCRIPT_NAME} -p 14d -g category        # 2 weeks, grouped by type
+    ${SCRIPT_NAME} -p week -o CHANGELOG.md   # Save to file
+    ${SCRIPT_NAME} stats -p month            # Monthly statistics
+    ${SCRIPT_NAME} authors -p week           # Active authors this week
+
+${BOLD}COMMIT CATEGORIES${RESET}
+    Detects conventional commits (feat:, fix:, docs:, etc.) and
+    uses heuristic fallback for non-conventional messages.
+
+    🚀 Features     ✅ Added       🐛 Fixes        🔧 Chores
+    📖 Docs          🎨 Style       ♻️ Refactor      ⚡ Performance
+    🧪 Tests         🔒 Security    🗑️ Removed       📦 Dependencies
+EOF
+}
+
+die() {
+    echo -e "${RED}Error:${RESET} $*" >&2
+    exit 1
+}
+
+info() {
+    [[ "$FORMAT" == "terminal" ]] && echo -e "${DIM}$*${RESET}" >&2
+}
+
+# ─── Period Parsing ─────────────────────────────────────────────────────────
+
+parse_period() {
+    local period="$1"
+    local now
+    now=$(date +%s)
+
+    case "$period" in
+        day|today)
+            date -d "yesterday" +%Y-%m-%dT00:00:00 2>/dev/null || \
+            date -v-1d +%Y-%m-%dT00:00:00 2>/dev/null
+            ;;
+        week)
+            date -d "7 days ago" +%Y-%m-%dT00:00:00 2>/dev/null || \
+            date -v-7d +%Y-%m-%dT00:00:00 2>/dev/null
+            ;;
+        month)
+            date -d "30 days ago" +%Y-%m-%dT00:00:00 2>/dev/null || \
+            date -v-30d +%Y-%m-%dT00:00:00 2>/dev/null
+            ;;
+        *d)
+            local days="${period%d}"
+            [[ "$days" =~ ^[0-9]+$ ]] || die "Invalid period: $period"
+            date -d "$days days ago" +%Y-%m-%dT00:00:00 2>/dev/null || \
+            date -v-${days}d +%Y-%m-%dT00:00:00 2>/dev/null
+            ;;
+        *)
+            die "Invalid period: $period (use: day, week, month, or Nd)"
+            ;;
+    esac
+}
+
+period_label() {
+    case "$PERIOD" in
+        day|today)  echo "today" ;;
+        week)       echo "this week" ;;
+        month)      echo "this month" ;;
+        *d)         echo "last ${PERIOD%d} days" ;;
+    esac
+}
+
+# ─── Repo Discovery ────────────────────────────────────────────────────────
+
+discover_repos() {
+    local count=0
+    local repo_list=()
+
+    # Find all .git directories (max depth 3 to avoid deep nesting)
+    while IFS= read -r gitdir; do
+        local repo_path
+        repo_path=$(dirname "$gitdir")
+        local repo_name
+        repo_name=$(basename "$repo_path")
+
+        # Skip hidden directories, node_modules, .next, etc.
+        case "$repo_path" in
+            */node_modules/*|*/.next/*|*/vendor/*|*/__pycache__/*) continue ;;
+            */.git/*) continue ;;
+        esac
+
+        repo_list+=("$repo_path")
+        count=$((count + 1))
+
+        if [[ $count -ge $MAX_REPOS ]]; then
+            info "⚠️  Reached max repos limit ($MAX_REPOS)"
+            break
+        fi
+    done < <(find "$WORKSPACE" -maxdepth 3 -name ".git" -type d 2>/dev/null | sort)
+
+    [[ ${#repo_list[@]} -gt 0 ]] && printf '%s\n' "${repo_list[@]}"
+}
+
+# ─── Commit Categorization ─────────────────────────────────────────────────
+
+categorize_commit() {
+    local msg="$1"
+    local msg_lower
+    msg_lower=$(echo "$msg" | tr '[:upper:]' '[:lower:]')
+
+    # Conventional commits (strict)
+    if [[ "$msg_lower" =~ ^feat[:\(!/] ]]; then echo "feature"; return; fi
+    if [[ "$msg_lower" =~ ^fix[:\(!/] ]]; then echo "fix"; return; fi
+    if [[ "$msg_lower" =~ ^docs[:\(!/] ]]; then echo "docs"; return; fi
+    if [[ "$msg_lower" =~ ^style[:\(!/] ]]; then echo "style"; return; fi
+    if [[ "$msg_lower" =~ ^refactor[:\(!/] ]]; then echo "refactor"; return; fi
+    if [[ "$msg_lower" =~ ^perf[:\(!/] ]]; then echo "perf"; return; fi
+    if [[ "$msg_lower" =~ ^test[:\(!/] ]]; then echo "test"; return; fi
+    if [[ "$msg_lower" =~ ^chore[:\(!/] ]]; then echo "chore"; return; fi
+    if [[ "$msg_lower" =~ ^ci[:\(!/] ]]; then echo "ci"; return; fi
+    if [[ "$msg_lower" =~ ^build[:\(!/] ]]; then echo "build"; return; fi
+    if [[ "$msg_lower" =~ ^revert[:\(!/] ]]; then echo "revert"; return; fi
+    if [[ "$msg_lower" =~ ^security[:\(!/] ]]; then echo "security"; return; fi
+    if [[ "$msg_lower" =~ ^dep[s]?[:\(!/] ]]; then echo "deps"; return; fi
+
+    # Heuristic fallback
+    if [[ "$msg_lower" =~ (add|added|new|create|implement|introduce) ]]; then echo "feature"; return; fi
+    if [[ "$msg_lower" =~ (fix|bug|patch|resolve|repair|correct|hotfix) ]]; then echo "fix"; return; fi
+    if [[ "$msg_lower" =~ (doc|readme|comment|jsdoc|typo|spelling) ]]; then echo "docs"; return; fi
+    if [[ "$msg_lower" =~ (refactor|restructure|reorganize|rewrite|simplify|clean) ]]; then echo "refactor"; return; fi
+    if [[ "$msg_lower" =~ (test|spec|coverage|assert) ]]; then echo "test"; return; fi
+    if [[ "$msg_lower" =~ (style|format|lint|prettier|indent|whitespace) ]]; then echo "style"; return; fi
+    if [[ "$msg_lower" =~ (perf|optimize|speed|fast|cache|lazy|benchmark) ]]; then echo "perf"; return; fi
+    if [[ "$msg_lower" =~ (security|cve|vuln|auth|encrypt|csrf|xss|sanitize) ]]; then echo "security"; return; fi
+    if [[ "$msg_lower" =~ (bump|upgrade|update|depend|package|npm|yarn|pip) ]]; then echo "deps"; return; fi
+    if [[ "$msg_lower" =~ (remove|delete|drop|deprecat|clean.?up) ]]; then echo "removed"; return; fi
+    if [[ "$msg_lower" =~ (deploy|release|version|tag|publish|ship) ]]; then echo "release"; return; fi
+    if [[ "$msg_lower" =~ (ci|pipeline|workflow|github.action|jenkins|docker) ]]; then echo "ci"; return; fi
+    if [[ "$msg_lower" =~ (config|setting|env|\.env|\.yml|\.yaml|\.json|\.toml) ]]; then echo "chore"; return; fi
+    if [[ "$msg_lower" =~ (merge|revert) ]]; then echo "merge"; return; fi
+    if [[ "$msg_lower" =~ (init|initial|setup|scaffold|bootstrap|skeleton) ]]; then echo "init"; return; fi
+    if [[ "$msg_lower" =~ (wip|progress|draft|temp) ]]; then echo "wip"; return; fi
+
+    echo "other"
+}
+
+category_icon() {
+    case "$1" in
+        feature)  echo "🚀" ;;
+        fix)      echo "🐛" ;;
+        docs)     echo "📖" ;;
+        refactor) echo "♻️" ;;
+        test)     echo "🧪" ;;
+        style)    echo "🎨" ;;
+        perf)     echo "⚡" ;;
+        security) echo "🔒" ;;
+        deps)     echo "📦" ;;
+        removed)  echo "🗑️" ;;
+        release)  echo "🏷️" ;;
+        ci)       echo "🔧" ;;
+        chore)    echo "🔧" ;;
+        merge)    echo "🔀" ;;
+        init)     echo "🎉" ;;
+        revert)   echo "⏪" ;;
+        wip)      echo "🚧" ;;
+        build)    echo "🏗️" ;;
+        other)    echo "📝" ;;
+        *)        echo "📝" ;;
+    esac
+}
+
+category_label() {
+    case "$1" in
+        feature)  echo "Features" ;;
+        fix)      echo "Bug Fixes" ;;
+        docs)     echo "Documentation" ;;
+        refactor) echo "Refactoring" ;;
+        test)     echo "Tests" ;;
+        style)    echo "Style" ;;
+        perf)     echo "Performance" ;;
+        security) echo "Security" ;;
+        deps)     echo "Dependencies" ;;
+        removed)  echo "Removed" ;;
+        release)  echo "Releases" ;;
+        ci)       echo "CI/Build" ;;
+        chore)    echo "Chores" ;;
+        merge)    echo "Merges" ;;
+        init)     echo "Initialization" ;;
+        revert)   echo "Reverts" ;;
+        wip)      echo "Work in Progress" ;;
+        build)    echo "Build" ;;
+        other)    echo "Other" ;;
+        *)        echo "Other" ;;
+    esac
+}
+
+# Category sort order (features first, other last)
+category_order() {
+    case "$1" in
+        feature)  echo "01" ;;
+        fix)      echo "02" ;;
+        security) echo "03" ;;
+        perf)     echo "04" ;;
+        refactor) echo "05" ;;
+        docs)     echo "06" ;;
+        test)     echo "07" ;;
+        deps)     echo "08" ;;
+        style)    echo "09" ;;
+        ci)       echo "10" ;;
+        chore)    echo "11" ;;
+        release)  echo "12" ;;
+        removed)  echo "13" ;;
+        init)     echo "14" ;;
+        revert)   echo "15" ;;
+        merge)    echo "16" ;;
+        wip)      echo "17" ;;
+        build)    echo "18" ;;
+        other)    echo "99" ;;
+        *)        echo "99" ;;
+    esac
+}
+
+# ─── Clean commit message ──────────────────────────────────────────────────
+
+clean_message() {
+    local msg="$1"
+    # Remove conventional commit prefix
+    msg=$(echo "$msg" | sed -E 's/^(feat|fix|docs|style|refactor|perf|test|chore|ci|build|revert|security|deps?)[(!:/][ ]*//')
+    # Remove scope parentheses if present
+    msg=$(echo "$msg" | sed -E 's/^\([^)]*\)[: ]*//')
+    # Remove leading punctuation/space
+    msg=$(echo "$msg" | sed -E 's/^[: ]+//')
+    # Capitalize first letter
+    msg=$(echo "$msg" | sed -E 's/^(.)/\U\1/')
+    echo "$msg"
+}
+
+# ─── Collect commits ───────────────────────────────────────────────────────
+
+# Global arrays to store commit data
+declare -a COMMIT_HASHES=()
+declare -a COMMIT_REPOS=()
+declare -a COMMIT_DATES=()
+declare -a COMMIT_AUTHORS=()
+declare -a COMMIT_MESSAGES=()
+declare -a COMMIT_CATEGORIES=()
+declare -a COMMIT_FILES_CHANGED=()
+
+collect_commits() {
+    local since="$1"
+    local total_repos=0
+    local active_repos=0
+    local total_commits=0
+
+    info "📂 Scanning workspace: $WORKSPACE"
+    info "📅 Period: $(period_label) (since $since)"
+    info ""
+
+    while IFS= read -r repo_path; do
+        total_repos=$((total_repos + 1))
+        local repo_name
+        repo_name=$(basename "$repo_path")
+
+        # Build git log command
+        local git_args=(log --since="$since" --format="%H|%aI|%an|%s" --no-decorate)
+
+        if [[ "$INCLUDE_MERGES" == "false" ]]; then
+            git_args+=(--no-merges)
+        fi
+
+        if [[ -n "$AUTHOR" ]]; then
+            git_args+=(--author="$AUTHOR")
+        fi
+
+        local has_commits=false
+        while IFS='|' read -r hash date author msg; do
+            [[ -z "$hash" ]] && continue
+            has_commits=true
+
+            local category
+            category=$(categorize_commit "$msg")
+
+            # Get files changed count (use diff-tree which handles root commits)
+            local files_count=0
+            files_count=$( (set +o pipefail; cd "$repo_path" && git diff-tree --no-commit-id --name-only -r "$hash" 2>/dev/null | wc -l) || echo "0")
+            files_count=$(echo "$files_count" | tr -d '[:space:]')
+            [[ "$files_count" =~ ^[0-9]+$ ]] || files_count=0
+
+            COMMIT_HASHES+=("$hash")
+            COMMIT_REPOS+=("$repo_name")
+            COMMIT_DATES+=("$date")
+            COMMIT_AUTHORS+=("$author")
+            COMMIT_MESSAGES+=("$msg")
+            COMMIT_CATEGORIES+=("$category")
+            COMMIT_FILES_CHANGED+=("$files_count")
+
+            total_commits=$((total_commits + 1))
+        done < <(cd "$repo_path" && git "${git_args[@]}" 2>/dev/null || true)
+
+        if [[ "$has_commits" == "true" ]]; then
+            active_repos=$((active_repos + 1))
+        fi
+    done < <(discover_repos)
+
+    info "📊 Found $total_commits commits across $active_repos/$total_repos repos"
+    info ""
+
+    # Export stats
+    STAT_TOTAL_REPOS=$total_repos
+    STAT_ACTIVE_REPOS=$active_repos
+    STAT_TOTAL_COMMITS=$total_commits
+}
+
+# ─── Output: Terminal ───────────────────────────────────────────────────────
+
+output_terminal_by_repo() {
+    local current_repo=""
+
+    echo -e "${BOLD}${WHITE}╔════════════════════════════════════════════════════════════╗${RESET}"
+    echo -e "${BOLD}${WHITE}║  📋 Patch Notes — $(period_label)$(printf '%*s' $((36 - ${#PERIOD})) '')  ║${RESET}"
+    echo -e "${BOLD}${WHITE}╚════════════════════════════════════════════════════════════╝${RESET}"
+    echo ""
+
+    # Group by repo
+    local prev_repo=""
+    local seen_repos=()
+
+    # Get unique repos in order of appearance
+    for i in "${!COMMIT_REPOS[@]}"; do
+        local repo="${COMMIT_REPOS[$i]}"
+        local already_seen=false
+        for s in "${seen_repos[@]+"${seen_repos[@]}"}"; do
+            if [[ "$s" == "$repo" ]]; then
+                already_seen=true
+                break
+            fi
+        done
+        if [[ "$already_seen" == "false" ]]; then
+            seen_repos+=("$repo")
+        fi
+    done
+
+    for repo in "${seen_repos[@]}"; do
+        # Count commits for this repo
+        local repo_count=0
+        for i in "${!COMMIT_REPOS[@]}"; do
+            [[ "${COMMIT_REPOS[$i]}" == "$repo" ]] && repo_count=$((repo_count + 1))
+        done
+
+        echo -e "${BOLD}${CYAN}┌─ ${repo}${RESET} ${DIM}(${repo_count} commits)${RESET}"
+
+        # Collect categories for this repo
+        local seen_cats=()
+        for i in "${!COMMIT_REPOS[@]}"; do
+            if [[ "${COMMIT_REPOS[$i]}" == "$repo" ]]; then
+                local cat="${COMMIT_CATEGORIES[$i]}"
+                local already=false
+                for s in "${seen_cats[@]+"${seen_cats[@]}"}"; do
+                    [[ "$s" == "$cat" ]] && already=true && break
+                done
+                [[ "$already" == "false" ]] && seen_cats+=("$cat")
+            fi
+        done
+
+        # Sort categories by priority
+        local sorted_cats=()
+        while IFS= read -r cat; do
+            sorted_cats+=("$cat")
+        done < <(for c in "${seen_cats[@]}"; do echo "$(category_order "$c") $c"; done | sort | awk '{print $2}')
+
+        for cat in "${sorted_cats[@]}"; do
+            local icon
+            icon=$(category_icon "$cat")
+            local label
+            label=$(category_label "$cat")
+            echo -e "│  ${icon} ${BOLD}${label}${RESET}"
+
+            for i in "${!COMMIT_REPOS[@]}"; do
+                if [[ "${COMMIT_REPOS[$i]}" == "$repo" ]] && [[ "${COMMIT_CATEGORIES[$i]}" == "$cat" ]]; then
+                    local cleaned
+                    cleaned=$(clean_message "${COMMIT_MESSAGES[$i]}")
+                    local short_hash="${COMMIT_HASHES[$i]:0:7}"
+                    local date_short
+                    date_short=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+                    local files="${COMMIT_FILES_CHANGED[$i]}"
+
+                    echo -e "│    ${DIM}${short_hash}${RESET}  ${cleaned} ${DIM}(${date_short}, ${files} files)${RESET}"
+                fi
+            done
+        done
+
+        echo -e "${BOLD}${CYAN}└──${RESET}"
+        echo ""
+    done
+}
+
+output_terminal_by_category() {
+    echo -e "${BOLD}${WHITE}╔════════════════════════════════════════════════════════════╗${RESET}"
+    echo -e "${BOLD}${WHITE}║  📋 Patch Notes — $(period_label)$(printf '%*s' $((36 - ${#PERIOD})) '')  ║${RESET}"
+    echo -e "${BOLD}${WHITE}╚════════════════════════════════════════════════════════════╝${RESET}"
+    echo ""
+
+    # Get unique categories
+    local seen_cats=()
+    for i in "${!COMMIT_CATEGORIES[@]}"; do
+        local cat="${COMMIT_CATEGORIES[$i]}"
+        local already=false
+        for s in "${seen_cats[@]+"${seen_cats[@]}"}"; do
+            [[ "$s" == "$cat" ]] && already=true && break
+        done
+        [[ "$already" == "false" ]] && seen_cats+=("$cat")
+    done
+
+    # Sort categories
+    local sorted_cats=()
+    while IFS= read -r cat; do
+        sorted_cats+=("$cat")
+    done < <(for c in "${seen_cats[@]}"; do echo "$(category_order "$c") $c"; done | sort | awk '{print $2}')
+
+    for cat in "${sorted_cats[@]}"; do
+        local icon
+        icon=$(category_icon "$cat")
+        local label
+        label=$(category_label "$cat")
+
+        local cat_count=0
+        for i in "${!COMMIT_CATEGORIES[@]}"; do
+            [[ "${COMMIT_CATEGORIES[$i]}" == "$cat" ]] && cat_count=$((cat_count + 1))
+        done
+
+        echo -e "${BOLD}${icon} ${label}${RESET} ${DIM}(${cat_count})${RESET}"
+
+        for i in "${!COMMIT_CATEGORIES[@]}"; do
+            if [[ "${COMMIT_CATEGORIES[$i]}" == "$cat" ]]; then
+                local cleaned
+                cleaned=$(clean_message "${COMMIT_MESSAGES[$i]}")
+                local repo="${COMMIT_REPOS[$i]}"
+                local short_hash="${COMMIT_HASHES[$i]:0:7}"
+
+                echo -e "  ${DIM}${short_hash}${RESET}  ${cleaned} ${DIM}[${repo}]${RESET}"
+            fi
+        done
+        echo ""
+    done
+}
+
+output_terminal_by_date() {
+    echo -e "${BOLD}${WHITE}╔════════════════════════════════════════════════════════════╗${RESET}"
+    echo -e "${BOLD}${WHITE}║  📋 Patch Notes — $(period_label)$(printf '%*s' $((36 - ${#PERIOD})) '')  ║${RESET}"
+    echo -e "${BOLD}${WHITE}╚════════════════════════════════════════════════════════════╝${RESET}"
+    echo ""
+
+    # Get unique dates
+    local seen_dates=()
+    for i in "${!COMMIT_DATES[@]}"; do
+        local d
+        d=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+        local already=false
+        for s in "${seen_dates[@]+"${seen_dates[@]}"}"; do
+            [[ "$s" == "$d" ]] && already=true && break
+        done
+        [[ "$already" == "false" ]] && seen_dates+=("$d")
+    done
+
+    # Sort dates (newest first)
+    local sorted_dates=()
+    while IFS= read -r d; do
+        sorted_dates+=("$d")
+    done < <(printf '%s\n' "${seen_dates[@]}" | sort -r)
+
+    for target_date in "${sorted_dates[@]}"; do
+        local day_name
+        day_name=$(date -d "$target_date" +%A 2>/dev/null || date -jf "%Y-%m-%d" "$target_date" +%A 2>/dev/null || echo "")
+
+        local date_count=0
+        for i in "${!COMMIT_DATES[@]}"; do
+            local d
+            d=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+            [[ "$d" == "$target_date" ]] && date_count=$((date_count + 1))
+        done
+
+        echo -e "${BOLD}${YELLOW}📅 ${target_date}${RESET} ${DIM}${day_name} — ${date_count} commits${RESET}"
+
+        for i in "${!COMMIT_DATES[@]}"; do
+            local d
+            d=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+            if [[ "$d" == "$target_date" ]]; then
+                local icon
+                icon=$(category_icon "${COMMIT_CATEGORIES[$i]}")
+                local cleaned
+                cleaned=$(clean_message "${COMMIT_MESSAGES[$i]}")
+                local repo="${COMMIT_REPOS[$i]}"
+                local short_hash="${COMMIT_HASHES[$i]:0:7}"
+
+                echo -e "  ${icon} ${DIM}${short_hash}${RESET}  ${cleaned} ${DIM}[${repo}]${RESET}"
+            fi
+        done
+        echo ""
+    done
+}
+
+output_terminal_stats() {
+    [[ "$SHOW_STATS" == "false" ]] && return
+
+    echo -e "${BOLD}${WHITE}── Statistics ──────────────────────────────────────────────${RESET}"
+    echo ""
+
+    # Commits per category
+    declare -A cat_counts
+    for cat in "${COMMIT_CATEGORIES[@]}"; do
+        cat_counts[$cat]=$(( ${cat_counts[$cat]:-0} + 1 ))
+    done
+
+    echo -e "  ${BOLD}By Category:${RESET}"
+    while IFS= read -r line; do
+        local count="${line%% *}"
+        local cat="${line#* }"
+        local icon
+        icon=$(category_icon "$cat")
+        local label
+        label=$(category_label "$cat")
+        local bar=""
+        local max_bar=30
+        local bar_len=$(( count * max_bar / (STAT_TOTAL_COMMITS > 0 ? STAT_TOTAL_COMMITS : 1) ))
+        [[ $bar_len -lt 1 ]] && bar_len=1
+        for ((j=0; j<bar_len; j++)); do bar+="█"; done
+        printf "    ${icon} %-15s %3d  ${GREEN}%s${RESET}\n" "$label" "$count" "$bar"
+    done < <(for c in "${!cat_counts[@]}"; do echo "${cat_counts[$c]} $c"; done | sort -rn)
+
+    echo ""
+
+    # Commits per repo (top 10)
+    declare -A repo_counts
+    for repo in "${COMMIT_REPOS[@]}"; do
+        repo_counts[$repo]=$(( ${repo_counts[$repo]:-0} + 1 ))
+    done
+
+    echo -e "  ${BOLD}Top Repos:${RESET}"
+    local repo_rank=0
+    while IFS= read -r line; do
+        repo_rank=$((repo_rank + 1))
+        [[ $repo_rank -gt 10 ]] && break
+        local count="${line%% *}"
+        local repo="${line#* }"
+        local bar=""
+        local bar_len=$(( count * 30 / (STAT_TOTAL_COMMITS > 0 ? STAT_TOTAL_COMMITS : 1) ))
+        [[ $bar_len -lt 1 ]] && bar_len=1
+        for ((j=0; j<bar_len; j++)); do bar+="█"; done
+        printf "    %-25s %3d  ${CYAN}%s${RESET}\n" "$repo" "$count" "$bar"
+    done < <(for r in "${!repo_counts[@]}"; do echo "${repo_counts[$r]} $r"; done | sort -rn)
+
+    echo ""
+
+    # Authors
+    declare -A author_counts
+    for author in "${COMMIT_AUTHORS[@]}"; do
+        author_counts[$author]=$(( ${author_counts[$author]:-0} + 1 ))
+    done
+
+    echo -e "  ${BOLD}Authors:${RESET}"
+    while IFS= read -r line; do
+        local count="${line%% *}"
+        local author="${line#* }"
+        printf "    👤 %-25s %3d commits\n" "$author" "$count"
+    done < <(for a in "${!author_counts[@]}"; do echo "${author_counts[$a]} $a"; done | sort -rn)
+
+    echo ""
+
+    # Total files changed
+    local total_files=0
+    for f in "${COMMIT_FILES_CHANGED[@]}"; do
+        total_files=$((total_files + f))
+    done
+
+    echo -e "  ${BOLD}Summary:${RESET}"
+    echo -e "    📊 ${STAT_TOTAL_COMMITS} commits across ${STAT_ACTIVE_REPOS} repos"
+    echo -e "    📁 ~${total_files} file changes"
+    echo -e "    📅 Period: $(period_label)"
+    echo ""
+}
+
+# ─── Output: Markdown ──────────────────────────────────────────────────────
+
+output_markdown() {
+    local today
+    today=$(date +%Y-%m-%d)
+
+    echo "# 📋 Patch Notes — $(period_label)"
+    echo ""
+    echo "_Generated on ${today}_"
+    echo ""
+
+    if [[ "$GROUP_BY" == "category" ]]; then
+        output_markdown_by_category
+    elif [[ "$GROUP_BY" == "date" ]]; then
+        output_markdown_by_date
+    else
+        output_markdown_by_repo
+    fi
+
+    if [[ "$SHOW_STATS" == "true" ]]; then
+        output_markdown_stats
+    fi
+}
+
+output_markdown_by_repo() {
+    local seen_repos=()
+    for i in "${!COMMIT_REPOS[@]}"; do
+        local repo="${COMMIT_REPOS[$i]}"
+        local already=false
+        for s in "${seen_repos[@]+"${seen_repos[@]}"}"; do
+            [[ "$s" == "$repo" ]] && already=true && break
+        done
+        [[ "$already" == "false" ]] && seen_repos+=("$repo")
+    done
+
+    for repo in "${seen_repos[@]}"; do
+        local repo_count=0
+        for i in "${!COMMIT_REPOS[@]}"; do
+            [[ "${COMMIT_REPOS[$i]}" == "$repo" ]] && repo_count=$((repo_count + 1))
+        done
+
+        echo "## ${repo} (${repo_count} commits)"
+        echo ""
+
+        # Categories for this repo
+        local seen_cats=()
+        for i in "${!COMMIT_REPOS[@]}"; do
+            if [[ "${COMMIT_REPOS[$i]}" == "$repo" ]]; then
+                local cat="${COMMIT_CATEGORIES[$i]}"
+                local already=false
+                for s in "${seen_cats[@]+"${seen_cats[@]}"}"; do
+                    [[ "$s" == "$cat" ]] && already=true && break
+                done
+                [[ "$already" == "false" ]] && seen_cats+=("$cat")
+            fi
+        done
+
+        local sorted_cats=()
+        while IFS= read -r cat; do
+            sorted_cats+=("$cat")
+        done < <(for c in "${seen_cats[@]}"; do echo "$(category_order "$c") $c"; done | sort | awk '{print $2}')
+
+        for cat in "${sorted_cats[@]}"; do
+            local icon
+            icon=$(category_icon "$cat")
+            local label
+            label=$(category_label "$cat")
+            echo "### ${icon} ${label}"
+            echo ""
+
+            for i in "${!COMMIT_REPOS[@]}"; do
+                if [[ "${COMMIT_REPOS[$i]}" == "$repo" ]] && [[ "${COMMIT_CATEGORIES[$i]}" == "$cat" ]]; then
+                    local cleaned
+                    cleaned=$(clean_message "${COMMIT_MESSAGES[$i]}")
+                    local short_hash="${COMMIT_HASHES[$i]:0:7}"
+                    local date_short
+                    date_short=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+
+                    echo "- \`${short_hash}\` ${cleaned} _(${date_short})_"
+                fi
+            done
+            echo ""
+        done
+    done
+}
+
+output_markdown_by_category() {
+    local seen_cats=()
+    for i in "${!COMMIT_CATEGORIES[@]}"; do
+        local cat="${COMMIT_CATEGORIES[$i]}"
+        local already=false
+        for s in "${seen_cats[@]+"${seen_cats[@]}"}"; do
+            [[ "$s" == "$cat" ]] && already=true && break
+        done
+        [[ "$already" == "false" ]] && seen_cats+=("$cat")
+    done
+
+    local sorted_cats=()
+    while IFS= read -r cat; do
+        sorted_cats+=("$cat")
+    done < <(for c in "${seen_cats[@]}"; do echo "$(category_order "$c") $c"; done | sort | awk '{print $2}')
+
+    for cat in "${sorted_cats[@]}"; do
+        local icon
+        icon=$(category_icon "$cat")
+        local label
+        label=$(category_label "$cat")
+
+        echo "## ${icon} ${label}"
+        echo ""
+
+        for i in "${!COMMIT_CATEGORIES[@]}"; do
+            if [[ "${COMMIT_CATEGORIES[$i]}" == "$cat" ]]; then
+                local cleaned
+                cleaned=$(clean_message "${COMMIT_MESSAGES[$i]}")
+                local repo="${COMMIT_REPOS[$i]}"
+                local short_hash="${COMMIT_HASHES[$i]:0:7}"
+
+                echo "- \`${short_hash}\` ${cleaned} _[${repo}]_"
+            fi
+        done
+        echo ""
+    done
+}
+
+output_markdown_by_date() {
+    local seen_dates=()
+    for i in "${!COMMIT_DATES[@]}"; do
+        local d
+        d=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+        local already=false
+        for s in "${seen_dates[@]+"${seen_dates[@]}"}"; do
+            [[ "$s" == "$d" ]] && already=true && break
+        done
+        [[ "$already" == "false" ]] && seen_dates+=("$d")
+    done
+
+    local sorted_dates=()
+    while IFS= read -r d; do
+        sorted_dates+=("$d")
+    done < <(printf '%s\n' "${seen_dates[@]}" | sort -r)
+
+    for target_date in "${sorted_dates[@]}"; do
+        echo "## 📅 ${target_date}"
+        echo ""
+
+        for i in "${!COMMIT_DATES[@]}"; do
+            local d
+            d=$(echo "${COMMIT_DATES[$i]}" | cut -d'T' -f1)
+            if [[ "$d" == "$target_date" ]]; then
+                local icon
+                icon=$(category_icon "${COMMIT_CATEGORIES[$i]}")
+                local cleaned
+                cleaned=$(clean_message "${COMMIT_MESSAGES[$i]}")
+                local repo="${COMMIT_REPOS[$i]}"
+                local short_hash="${COMMIT_HASHES[$i]:0:7}"
+
+                echo "- ${icon} \`${short_hash}\` ${cleaned} _[${repo}]_"
+            fi
+        done
+        echo ""
+    done
+}
+
+output_markdown_stats() {
+    echo "## 📊 Statistics"
+    echo ""
+
+    declare -A cat_counts
+    for cat in "${COMMIT_CATEGORIES[@]}"; do
+        cat_counts[$cat]=$(( ${cat_counts[$cat]:-0} + 1 ))
+    done
+
+    echo "| Category | Count |"
+    echo "|----------|-------|"
+    while IFS= read -r line; do
+        local count="${line%% *}"
+        local cat="${line#* }"
+        local icon
+        icon=$(category_icon "$cat")
+        local label
+        label=$(category_label "$cat")
+        echo "| ${icon} ${label} | ${count} |"
+    done < <(for c in "${!cat_counts[@]}"; do echo "${cat_counts[$c]} $c"; done | sort -rn)
+    echo ""
+
+    local total_files=0
+    for f in "${COMMIT_FILES_CHANGED[@]}"; do
+        total_files=$((total_files + f))
+    done
+
+    echo "**Total:** ${STAT_TOTAL_COMMITS} commits across ${STAT_ACTIVE_REPOS} repos, ~${total_files} file changes"
+    echo ""
+}
+
+# ─── Output: JSON ──────────────────────────────────────────────────────────
+
+output_json() {
+    echo "{"
+    echo "  \"generated\": \"$(date -Iseconds)\","
+    echo "  \"period\": \"$PERIOD\","
+    echo "  \"workspace\": \"$WORKSPACE\","
+    echo "  \"stats\": {"
+    echo "    \"totalRepos\": $STAT_TOTAL_REPOS,"
+    echo "    \"activeRepos\": $STAT_ACTIVE_REPOS,"
+    echo "    \"totalCommits\": $STAT_TOTAL_COMMITS"
+    echo "  },"
+    echo "  \"commits\": ["
+
+    local first=true
+    for i in "${!COMMIT_HASHES[@]}"; do
+        if [[ "$first" == "true" ]]; then
+            first=false
+        else
+            echo ","
+        fi
+
+        # Escape JSON strings
+        local msg="${COMMIT_MESSAGES[$i]}"
+        msg="${msg//\\/\\\\}"
+        msg="${msg//\"/\\\"}"
+
+        local author="${COMMIT_AUTHORS[$i]}"
+        author="${author//\\/\\\\}"
+        author="${author//\"/\\\"}"
+
+        printf '    {'
+        printf '"hash": "%s", ' "${COMMIT_HASHES[$i]}"
+        printf '"repo": "%s", ' "${COMMIT_REPOS[$i]}"
+        printf '"date": "%s", ' "${COMMIT_DATES[$i]}"
+        printf '"author": "%s", ' "$author"
+        printf '"message": "%s", ' "$msg"
+        printf '"category": "%s", ' "${COMMIT_CATEGORIES[$i]}"
+        printf '"filesChanged": %s' "${COMMIT_FILES_CHANGED[$i]}"
+        printf '}'
+    done
+
+    echo ""
+    echo "  ]"
+    echo "}"
+}
+
+# ─── Commands ───────────────────────────────────────────────────────────────
+
+cmd_generate() {
+    local since
+    since=$(parse_period "$PERIOD")
+    collect_commits "$since"
+
+    if [[ ${#COMMIT_HASHES[@]} -eq 0 ]]; then
+        if [[ "$FORMAT" == "json" ]]; then
+            echo '{"generated":"'"$(date -Iseconds)"'","period":"'"$PERIOD"'","commits":[],"stats":{"totalRepos":'"$STAT_TOTAL_REPOS"',"activeRepos":0,"totalCommits":0}}'
+        elif [[ "$FORMAT" == "markdown" ]]; then
+            echo "# 📋 Patch Notes — $(period_label)"
+            echo ""
+            echo "_No commits found for this period._"
+        else
+            echo -e "${YELLOW}No commits found $(period_label).${RESET}"
+        fi
+        return
+    fi
+
+    local output_func
+    case "$FORMAT" in
+        terminal)
+            case "$GROUP_BY" in
+                repo)     output_terminal_by_repo ;;
+                category) output_terminal_by_category ;;
+                date)     output_terminal_by_date ;;
+            esac
+            output_terminal_stats
+            ;;
+        markdown)
+            output_markdown
+            ;;
+        json)
+            output_json
+            ;;
+    esac
+}
+
+cmd_repos() {
+    local since
+    since=$(parse_period "$PERIOD")
+
+    echo -e "${BOLD}Git repos in workspace:${RESET}"
+    echo ""
+
+    while IFS= read -r repo_path; do
+        local repo_name
+        repo_name=$(basename "$repo_path")
+
+        local commit_count
+        commit_count=$(cd "$repo_path" && git log --since="$since" --oneline --no-merges 2>/dev/null | wc -l)
+        commit_count=$(echo "$commit_count" | tr -d ' ')
+
+        local last_commit
+        last_commit=$(cd "$repo_path" && git log -1 --format="%ar" 2>/dev/null || echo "unknown")
+
+        local branch
+        branch=$(cd "$repo_path" && git branch --show-current 2>/dev/null || echo "?")
+
+        if [[ $commit_count -gt 0 ]]; then
+            echo -e "  ${GREEN}●${RESET} ${BOLD}${repo_name}${RESET}  ${commit_count} commits $(period_label)  ${DIM}(${branch}, last: ${last_commit})${RESET}"
+        elif [[ "$SKIP_EMPTY" == "false" ]]; then
+            echo -e "  ${DIM}○ ${repo_name}  0 commits $(period_label)  (${branch}, last: ${last_commit})${RESET}"
+        fi
+    done < <(discover_repos)
+}
+
+cmd_authors() {
+    local since
+    since=$(parse_period "$PERIOD")
+
+    echo -e "${BOLD}Active authors $(period_label):${RESET}"
+    echo ""
+
+    declare -A authors
+    while IFS= read -r repo_path; do
+        while IFS= read -r author; do
+            [[ -z "$author" ]] && continue
+            authors[$author]=$(( ${authors[$author]:-0} + 1 ))
+        done < <(cd "$repo_path" && git log --since="$since" --format="%an" --no-merges 2>/dev/null || true)
+    done < <(discover_repos)
+
+    while IFS= read -r line; do
+        local count="${line%% *}"
+        local author="${line#* }"
+        echo -e "  👤 ${BOLD}${author}${RESET}  ${count} commits"
+    done < <(for a in "${!authors[@]}"; do echo "${authors[$a]} $a"; done | sort -rn)
+}
+
+cmd_stats() {
+    local since
+    since=$(parse_period "$PERIOD")
+    collect_commits "$since"
+
+    if [[ ${#COMMIT_HASHES[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}No commits found $(period_label).${RESET}"
+        return
+    fi
+
+    output_terminal_stats
+}
+
+# ─── Main ───────────────────────────────────────────────────────────────────
+
+main() {
+    local command="generate"
+
+    # Parse command
+    if [[ $# -gt 0 ]] && [[ "$1" != -* ]]; then
+        command="$1"
+        shift
+    fi
+
+    # Parse options
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -w|--workspace)   WORKSPACE="$2"; shift 2 ;;
+            -p|--period)      PERIOD="$2"; shift 2 ;;
+            -f|--format)      FORMAT="$2"; shift 2 ;;
+            -o|--output)      OUTPUT="$2"; shift 2 ;;
+            -a|--author)      AUTHOR="$2"; shift 2 ;;
+            -g|--group-by)    GROUP_BY="$2"; shift 2 ;;
+            --include-merges) INCLUDE_MERGES=true; shift ;;
+            --no-stats)       SHOW_STATS=false; shift ;;
+            --no-skip-empty)  SKIP_EMPTY=false; shift ;;
+            --max-repos)      MAX_REPOS="$2"; shift 2 ;;
+            -V|--version)     echo "$SCRIPT_NAME v$VERSION"; exit 0 ;;
+            -h|--help|help)   usage; exit 0 ;;
+            *)                die "Unknown option: $1 (see --help)" ;;
+        esac
+    done
+
+    # Validate
+    [[ -d "$WORKSPACE" ]] || die "Workspace not found: $WORKSPACE"
+    case "$FORMAT" in
+        terminal|markdown|json) ;;
+        *) die "Invalid format: $FORMAT (use: terminal, markdown, json)" ;;
+    esac
+    case "$GROUP_BY" in
+        repo|category|date) ;;
+        *) die "Invalid group-by: $GROUP_BY (use: repo, category, date)" ;;
+    esac
+
+    # Run command
+    if [[ -n "$OUTPUT" ]]; then
+        case "$command" in
+            generate) cmd_generate > "$OUTPUT" ;;
+            repos)    cmd_repos > "$OUTPUT" ;;
+            authors)  cmd_authors > "$OUTPUT" ;;
+            stats)    cmd_stats > "$OUTPUT" ;;
+            *)        die "Unknown command: $command" ;;
+        esac
+        info "✅ Output written to $OUTPUT"
+    else
+        case "$command" in
+            generate) cmd_generate ;;
+            repos)    cmd_repos ;;
+            authors)  cmd_authors ;;
+            stats)    cmd_stats ;;
+            help)     usage ;;
+            *)        die "Unknown command: $command" ;;
+        esac
+    fi
+}
+
+main "$@"
