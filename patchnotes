@@ -93,7 +93,7 @@ die() {
 }
 
 info() {
-    [[ "$FORMAT" == "terminal" ]] && echo -e "${DIM}$*${RESET}" >&2
+    [[ "$FORMAT" == "terminal" ]] && echo -e "${DIM}$*${RESET}" >&2 || true
 }
 
 # ─── Period Parsing ─────────────────────────────────────────────────────────
